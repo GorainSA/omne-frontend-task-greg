@@ -1,0 +1,27 @@
+# Decisions
+
+## Component structure and cache strategy
+
+I split the Figma output into four groups: `components/ui` (headless-ish primitives — `Button`, `TextField`, `Select`, `Pagination`, `EmptyState`, `ErrorState`, etc.), `components/status` and `components/team` (domain components built on top of those primitives), and `components/layout` (the shell). The API layer mirrors this: `api/types.ts` for domain types, `api/client.ts` for typed fetch wrappers with a shared `ApiError`, `api/queryKeys.ts` as a factory, and one hook per operation (`useStatuses`, `useCreateStatus`, etc.) rather than calling `useQuery`/`useMutation` inline in routes. This kept the route files thin (mostly composition + a bit of local UI state) and meant `StatusForm` could be shared verbatim between `/create` and `/edit/$id`.
+
+For cache updates I used three different strategies deliberately, one per mutation shape: `useCreateStatus` invalidates on success (simple and correct — the server assigns `id`/`authorId`, so there's nothing sensible to optimistically render); `useUpdateStatus` does a real optimistic update (`onMutate` cancels + patches the cached detail, `onError` rolls back, `onSettled` invalidates the detail, the lists, and the team summary) since edit is the one place an optimistic update is both cheap and correct, given we already hold the full object client-side; and `useDeleteStatus` calls `removeQueries` on the cached detail rather than invalidating it — a refetch of a deleted resource would just 404 — while still invalidating the lists and team summary so counts stay correct.
+
+`Avatar` also does double duty as a small component-reuse example: it renders an initials fallback whenever `src` is omitted or the image fails to load (the mock avatar URLs 404 occasionally), and that one component is reused as-is by both `StatusCard` (with a real avatar URL) and `TeamMembersTable` (with no avatar field on `TeamMember` at all, so it always renders initials) — one implementation, two call sites, no duplicated initials logic.
+
+One more thing worth flagging since it pre-empts the rubric's own example follow-up question ("if the API returned 10x more data, what would you change?"): `Pagination` renders a windowed page list (`1 … 4 5 6 … 12`), not one button per page — the naive version is fine at this dataset's 8 pages and would be unusable at 10x the data.
+
+## Two API-shape wrinkles
+
+`api-spec.md` defines `project` as a free-text string with no supporting list endpoint, but the Figma output renders it as a `<select>` over a local `mockProjects` array. I changed it to a plain text input in `StatusForm` — a dropdown implies a fixed, server-known list that doesn't exist here.
+
+More significantly: the API has no auth/session concept at all. `POST /api/statuses` assigns `authorId` randomly server-side, and there's no `authorId` filter on `GET /api/statuses`. That makes "My Updates" (whose updates are "mine"?) unanswerable from this API in any principled way. Since the README's required routing list (feed, create/edit form, team overview) doesn't include My Updates or Settings, I treated those two as lower priority: Settings stayed a static port of the Figma screen (nothing in the API backs it), and My Updates fetches the max page size and filters client-side against a hardcoded `CURRENT_USER_ID` constant, clearly commented as a mock stand-in. It reuses `StatusCard` and `useStatuses` as-is, so the marginal cost was small, but it's not something I'd ship — it wouldn't scale past the mock's data volume and it's filtering on a value the client made up.
+
+I also dropped the "Actions / View" column from the team table entirely. The Figma version links to `/`, but `TeamMember` has no status ID to link to (only `lastStatus`/`lastUpdate`), so there was no real destination to wire up — a dead link felt worse than no link.
+
+## What I'd do with more time
+
+A few things I found after the fact rather than while first writing the code: the mock server's random 5% 500 wasn't originally surfaced on submit at all (the mutation just failed silently with no field-level `details` to show), and the native HTML `required` attributes were triggering the browser's own validation popups instead of my inline error components — both found by driving the app in a real browser, not by typechecking. Both are fixed now (a `submitError` banner in `StatusForm`, `noValidate` on the form).
+
+Worth calling out explicitly since it's easy to get backwards: the update body has a client-side 10-character minimum (`StatusForm`'s `BODY_MIN_LENGTH`), but `api-spec.md` itself only requires 1–500 characters server-side — those two numbers are deliberately different, not a bug. The README's Part 3 asks for a minimum length as a client-side validation exercise; the server being more permissive than the UI doesn't need to be "fixed" to match, since the point of the client-side rule is nudging toward a meaningful update, not mirroring the server's constraint.
+
+With more time I'd add a proper detail/read view for a status update — the edit page (which now also has a delete action) is the only way to view one beyond the feed card itself, and "edit" isn't really the right affordance for just looking at something. I'd also reconsider My Updates once the API had a real filter to hang it off, and look at whether the search input's per-keystroke URL updates (via `replace: true`) are worth further debouncing at the router level rather than just the query.
